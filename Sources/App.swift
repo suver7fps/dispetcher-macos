@@ -29,7 +29,11 @@ struct PerfMonitorApp: App {
                 if monitor.freqState == .running || monitor.freqState == .starting {
                     Button("Скрыть частоты") { monitor.stopFrequencies() }
                 } else {
-                    Button("Показать частоты (пароль администратора)…") { monitor.startFrequencies() }
+                    Button(PowerMetricsRunner.ruleInstalled ? "Показать частоты"
+                                                            : "Показать частоты (пароль один раз)…") { monitor.startFrequencies() }
+                }
+                if PowerMetricsRunner.ruleInstalled {
+                    Button("Удалить разрешение на частоты…") { monitor.revokeFrequencyPermission() }
                 }
                 Divider()
                 Toggle("Пауза", isOn: $monitor.paused)

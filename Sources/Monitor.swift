@@ -75,7 +75,13 @@ final class Monitor: ObservableObject {
     func startFrequencies() {
         guard freqState != .starting && freqState != .running else { return }
         freqState = .starting
-        pmRunner.start(intervalMs: 1000)
+        pmRunner.start()
+    }
+
+    /// Удалить разрешение sudo: частоты выключаются, при следующем включении снова спросят пароль.
+    func revokeFrequencyPermission() {
+        stopFrequencies()
+        PowerMetricsRunner.removeRule { _ in }
     }
 
     func stopFrequencies() {

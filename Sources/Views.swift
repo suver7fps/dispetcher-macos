@@ -610,11 +610,12 @@ struct FreqControl: View {
         switch m.freqState {
         case .off:
             Button("Показать частоты…") { m.startFrequencies() }
-                .help("Потребуется пароль администратора: частоты читаются системной утилитой powermetrics")
+                .help(PowerMetricsRunner.ruleInstalled ? "Частоты читаются системной утилитой powermetrics"
+                       : "Пароль администратора понадобится один раз: частоты читаются системной утилитой powermetrics")
         case .starting:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text("Ожидание пароля…").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(PowerMetricsRunner.ruleInstalled ? "Запуск…" : "Ожидание пароля…").font(.system(size: 11)).foregroundStyle(.secondary)
             }
         case .running:
             EmptyView()

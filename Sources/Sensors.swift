@@ -196,81 +196,130 @@ struct PMSample {
     }
 }
 
-/// Запускает /usr/bin/powermetrics от root (через системный запрос пароля)
-/// и читает его вывод из именованного канала. Когда приложение закрывается,
-/// канал рвётся и powermetrics завершается сам.
+/// Запускает /usr/bin/powermetrics от root через `sudo -n`.
+///
+/// Пароль спрашивается один раз: приложение кладёт в /etc/sudoers.d правило,
+/// разрешающее без пароля ровно одну команду — powermetrics с фиксированными
+/// аргументами (без `-o`, т. е. без записи в файлы). Любые другие команды
+/// и аргументы по-прежнему требуют пароль.
 final class PowerMetricsRunner {
     var onSample: ((PMSample) -> Void)?
     var onEnd: ((String?) -> Void)?
 
-    private var fifo = ""
+    static let rulePath = "/etc/sudoers.d/dispetcher"
+    static let pmArgs = ["/usr/bin/powermetrics", "--samplers", "cpu_power,gpu_power", "-i", "1000", "-f", "plist"]
+
+    private var process: Process?
     private var stopRequested = false
 
-    func start(intervalMs: Int) {
+    /// Текст правила sudoers: запятые в аргументах экранируются.
+    private static var rule: String {
+        let cmd = pmArgs.map { $0.replacingOccurrences(of: ",", with: "\\,") }.joined(separator: " ")
+        return "# Диспетчер: частоты ЦП/GPU без пароля. Удалить: sudo rm \(rulePath)\n\(NSUserName()) ALL=(root) NOPASSWD: \(cmd)\n"
+    }
+
+    func start() {
         stopRequested = false
-        fifo = NSTemporaryDirectory() + "perfmonitor-\(getpid()).fifo"
-        unlink(fifo)
-        guard mkfifo(fifo, 0o600) == 0 else { finish("Не удалось создать канал для powermetrics"); return }
-
-        let reader = Thread { [weak self] in self?.readLoop() }
-        reader.start()
-
-        let cmd = "/usr/bin/powermetrics --samplers cpu_power,gpu_power -i \(intervalMs) -f plist > "
-        let script = """
-        do shell script ("\(cmd)" & quoted form of "\(fifo)" & " 2>/dev/null &") ¬
-          with prompt "Приложению «Диспетчер» нужны права администратора, чтобы показывать частоты процессора и GPU (через powermetrics)." ¬
-          with administrator privileges
-        """
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", script]
-        let err = Pipe()
-        p.standardError = err
-        p.standardOutput = FileHandle.nullDevice
-        p.terminationHandler = { [weak self] proc in
-            guard proc.terminationStatus != 0, let self else { return }
-            let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            self.unblockReader()
-            self.finish(text.contains("-128") ? "Запрос прав отменён" : "Не удалось запустить powermetrics")
-        }
-        do { try p.run() } catch { unblockReader(); finish("Не удалось запустить osascript") }
+        launch(installIfNeeded: true)
     }
 
     func stop() {
         stopRequested = true
-    }
-
-    /// Если пароль не ввели, читатель висит в open(): откроем канал на запись и сразу закроем.
-    private func unblockReader() {
-        let fd = open(fifo, O_WRONLY | O_NONBLOCK)
-        if fd >= 0 { close(fd) }
-        unlink(fifo)
+        process?.terminate()   // sudo передаст SIGTERM в powermetrics
+        process = nil
     }
 
     private func finish(_ message: String?) {
         DispatchQueue.main.async { [weak self] in self?.onEnd?(message) }
     }
 
-    private func readLoop() {
-        guard let fh = FileHandle(forReadingAtPath: fifo) else { finish("Не удалось открыть канал"); return }
-        unlink(fifo)
-        var buf = Data()
+    private func launch(installIfNeeded: Bool) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        p.arguments = ["-n"] + Self.pmArgs
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
         var gotData = false
-        while !stopRequested {
-            let chunk = fh.availableData
-            if chunk.isEmpty { break }
-            buf.append(chunk)
-            while let z = buf.firstIndex(of: 0) {
-                let doc = buf.subdata(in: buf.startIndex..<z)
-                buf = buf.subdata(in: buf.index(after: z)..<buf.endIndex)
-                if let s = Self.parse(doc) {
-                    gotData = true
-                    DispatchQueue.main.async { [weak self] in self?.onSample?(s) }
+        let lock = NSLock()
+
+        p.terminationHandler = { [weak self] proc in
+            guard let self else { return }
+            lock.lock(); let had = gotData; lock.unlock()
+            if self.stopRequested { return }
+            if !had && proc.terminationStatus != 0 {
+                // Правила ещё нет (sudo просит пароль) — один раз ставим его.
+                if installIfNeeded {
+                    self.installRule { error in
+                        if let error { self.finish(error) } else { self.launch(installIfNeeded: false) }
+                    }
+                } else {
+                    self.finish("Не удалось запустить powermetrics")
+                }
+            } else {
+                self.finish(had ? "powermetrics остановлен" : nil)
+            }
+        }
+
+        let reader = Thread { [weak self] in
+            var buf = Data()
+            let fh = out.fileHandleForReading
+            while true {
+                let chunk = fh.availableData
+                if chunk.isEmpty { break }
+                buf.append(chunk)
+                while let z = buf.firstIndex(of: 0) {
+                    let doc = buf.subdata(in: buf.startIndex..<z)
+                    buf = buf.subdata(in: buf.index(after: z)..<buf.endIndex)
+                    if let s = Self.parse(doc) {
+                        lock.lock(); gotData = true; lock.unlock()
+                        DispatchQueue.main.async { self?.onSample?(s) }
+                    }
                 }
             }
         }
-        try? fh.close()
-        if gotData { finish(stopRequested ? nil : "powermetrics остановлен") }
+
+        do {
+            try p.run()
+            process = p
+            reader.start()
+        } catch {
+            finish("Не удалось запустить sudo")
+        }
+    }
+
+    /// Один запрос пароля: проверяем правило через visudo и кладём его в /etc/sudoers.d.
+    private func installRule(_ done: @escaping (String?) -> Void) {
+        let tmp = NSTemporaryDirectory() + "dispetcher-sudoers-\(getpid())"
+        do { try Self.rule.write(toFile: tmp, atomically: true, encoding: .utf8) } catch { done("Не удалось подготовить правило"); return }
+        let shell = "/usr/sbin/visudo -cf '\(tmp)' && /usr/bin/install -m 0440 -o root -g wheel '\(tmp)' '\(Self.rulePath)'"
+        Self.runAdmin(shell, prompt: "«Диспетчеру» нужны права администратора, чтобы показывать частоты процессора и GPU. Пароль запрашивается один раз: после этого будет разрешена только команда powermetrics.") { ok, cancelled in
+            try? FileManager.default.removeItem(atPath: tmp)
+            done(ok ? nil : cancelled ? "Запрос прав отменён" : "Не удалось установить разрешение")
+        }
+    }
+
+    /// Удаляет правило (с запросом пароля). После этого частоты снова потребуют пароль.
+    static func removeRule(_ done: @escaping (Bool) -> Void) {
+        runAdmin("/bin/rm -f '\(rulePath)'", prompt: "«Диспетчер» удалит своё разрешение на запуск powermetrics без пароля.") { ok, _ in done(ok) }
+    }
+
+    static var ruleInstalled: Bool { FileManager.default.fileExists(atPath: rulePath) }
+
+    private static func runAdmin(_ shell: String, prompt: String, _ done: @escaping (_ ok: Bool, _ cancelled: Bool) -> Void) {
+        let esc = { (s: String) in s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "do shell script \"\(esc(shell))\" with prompt \"\(esc(prompt))\" with administrator privileges"]
+        let err = Pipe()
+        p.standardError = err
+        p.standardOutput = FileHandle.nullDevice
+        p.terminationHandler = { proc in
+            let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            DispatchQueue.main.async { done(proc.terminationStatus == 0, text.contains("-128")) }
+        }
+        do { try p.run() } catch { DispatchQueue.main.async { done(false, false) } }
     }
 
     private static func num(_ any: Any?) -> Double? { (any as? NSNumber)?.doubleValue }
