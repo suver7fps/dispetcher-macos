@@ -217,9 +217,11 @@ final class VolumeMapper {
             guard statfs(url.path, &st) == 0 else { continue }
             let from = withUnsafeBytes(of: st.f_mntfromname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             guard from.hasPrefix("/dev/"), let disk = Self.physicalDisk(String(from.dropFirst(5)), knownDisks) else { continue }
-            // «Доступно» как в Finder: с учётом очищаемого места.
-            let avail = rv.volumeAvailableCapacityForImportantUsage.map { UInt64(max($0, 0)) }
-                ?? UInt64(rv.volumeAvailableCapacity ?? 0)
+            // «Доступно» как в Finder: с учётом очищаемого места. Это значение есть только у APFS —
+            // для ExFAT, FAT, NTFS и HFS+ macOS возвращает 0, тогда берём обычное свободное место.
+            let plain = UInt64(max(rv.volumeAvailableCapacity ?? 0, 0))
+            let important = UInt64(max(rv.volumeAvailableCapacityForImportantUsage ?? 0, 0))
+            let avail = important > 0 ? max(important, plain) : plain
             map[disk, default: []].append(VolumeInfo(name: rv.volumeName ?? url.lastPathComponent, mount: url.path,
                                                      total: UInt64(total), available: min(avail, UInt64(total))))
         }
